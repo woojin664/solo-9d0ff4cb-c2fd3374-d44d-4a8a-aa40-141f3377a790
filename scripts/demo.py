@@ -14,6 +14,7 @@ import json
 import sys
 
 import httpx
+import httpx as _hx
 
 
 def show(label: str, body) -> None:
@@ -104,11 +105,49 @@ def main() -> int:
     show("readiness order-D after retry", r)
     check(r["ready"], "order-D ready after retry")
 
+    # 4b. headline scenario: deferred add, rejected withdrawal, false-confirm
+    # guard.  A fresh validation name keeps the sequence easy to read.
+    hname = "_acme-challenge.headline.example.com"
+    c.post("/orders", json={"order_id": "h-A", "name": hname, "txt_value": "txt-A"})
+    c.post(f"{ns2}/admin/delay", params={"ms": 700})
+    c.post("/orders", json={"order_id": "h-B", "name": hname, "txt_value": "txt-B"})
+    c.post(f"{ns2}/admin/fail", params={"after": 0})
+    c.post("/orders/h-B/close")  # ns2 refuses the withdrawal push
+    c.post(f"{ns2}/admin/fail", params={"after": -1})
+    c.post(f"{ns2}/admin/delay", params={"ms": 0})  # the add-B timer is still pending
+
+    # Readiness stays DNS-based: A is served by both nodes so h-A is
+    # verifiable -- but ns2 must not be marked as having the current version.
+    r = c.get("/orders/h-A/readiness").json()
+    show("readiness h-A while ns2 holds an old generation", r)
+    check(r["ready"] and not r["missing_nodes"], "readiness still follows real DNS answers")
+    target_gen = c.get("/state").json()["desired"][hname]["generation"]
+    ns2_confirmed = next(
+        n for n in c.get("/state").json()["nodes"] if n["id"] == "ns2"
+    )["confirmed"].get(hname)
+    check(
+        ns2_confirmed is None or ns2_confirmed["generation"] != target_gen,
+        "identical values did not falsely confirm the newer withdrawal version",
+    )
+
+    # /publish must补齐 the pending withdrawal instead of skipping the name.
+    published = c.post("/publish").json()
+    show("publish after recovery (withdrawal must be delivered)", published)
+    check(hname in published, "withdrawal was still pending and got delivered")
+    check(published[hname]["nodes"]["ns2"]["status"] == "applied", "ns2 applied the withdrawal")
+
+    import time as _time
+
+    _time.sleep(0.9)  # let the late add-B (older generation) land
+    zone = _hx.get(f"{ns2}/zone", timeout=3).json()["zones"][hname + "."]
+    show("ns2 zone after the late add-B update would have landed", zone)
+    check(zone["values"] == ["txt-A"], "late update did not resurrect txt-B")
+    check(zone["generation"] == target_gen, "ns2 stays at the withdrawal generation")
+    check(c.post("/publish").json() == {}, "nothing left to publish after convergence")
+
     # 5. late old update must not overwrite newer.  Use a name the planner is
     # not managing so the raw node-level guard can be shown in isolation; the
     # same guard is what protects planner pushes that arrive out of order.
-    import httpx as _hx
-
     late_name = "_acme-challenge.late.example.com"
     _hx.post(
         f"{ns2}/zone",

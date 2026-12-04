@@ -11,9 +11,16 @@ Responsibilities
   queries containing that order's value; otherwise name the nodes that lag.
 * Tolerate a node push failure: the other node keeps answering from its live
   zone, and ``/retry`` re-publishes the union required by the orders that are
-  still open (never stale snapshots).
+  still open (never stale snapshots).  A plain ``/publish`` reconciles a
+  recovered node too: a desired version that already landed (for example an
+  asynchronously applied deferred push) is confirmed without resending.
 * Send every push with a monotonically increasing generation; nodes reject
   older generations, so a delayed old update cannot clobber newer records.
+* Confirmation is per node + validation name + applied generation, never by
+  value equality alone: even when the new and old TXT sets look identical, the
+  pending entry is only cleared once the node reports that exact generation as
+  applied (including withdrawals of the last value).  ``/readiness`` still
+  judges verifiability purely from the nodes' real DNS answers.
 """
 
 from __future__ import annotations
@@ -108,12 +115,20 @@ class NodePushStatus(BaseModel):
     last_at: Optional[float] = None
 
 
+class NameConfirmation(BaseModel):
+    """The exact version the planner has verified landed on one node."""
+
+    values: List[str]
+    generation: int
+
+
 class NodeInfo(BaseModel):
     id: str
     api_url: str
     dns: str
     healthy: bool
     last_error: Optional[str] = None
+    confirmed: Dict[str, NameConfirmation] = Field(default_factory=dict)
     pushes: List[NodePushStatus] = Field(default_factory=list)
 
 
@@ -139,7 +154,10 @@ class NodeState:
     dns_port: int
     healthy: bool = True
     last_error: Optional[str] = None
-    # name -> (confirmed_values, confirmed_generation)
+    # name -> (confirmed_values, confirmed_generation).  Confirmation always
+    # carries the generation the node actually applied: identical values with
+    # an older generation (e.g. a withdrawal that only changes the version) do
+    # NOT count as confirmed, so the pending push is never skipped.
     confirmed: Dict[str, Tuple[List[str], int]] = field(default_factory=dict)
     # name -> last push result for visibility
     last_push: Dict[str, Dict] = field(default_factory=dict)
@@ -247,6 +265,13 @@ class Planner:
 
         Uses the current desired state, not a captured batch, so retries after
         closes/failures never resurrect withdrawn values.
+
+        Before every push the node is reconciled against its own applied
+        generation: if the desired version has already landed (e.g. a push
+        that answered ``deferred`` was applied asynchronously, or a previous
+        publish already converged), no request is sent and the pending entry
+        is cleared via confirmation instead.  This is also what makes a
+        recovered node converge on a plain ``/publish`` without /retry.
         """
         with self._lock:
             if not self.nodes:
@@ -262,7 +287,14 @@ class Planner:
                     "nodes": {},
                 }
                 for node_id, node in self.nodes.items():
-                    outcome = self._push(node, name, values, gen)
+                    if self._reconcile_node(node, name):
+                        outcome = {
+                            "ok": True,
+                            "status": "confirmed",
+                            "error": None,
+                        }
+                    else:
+                        outcome = self._push(node, name, values, gen)
                     results[name]["nodes"][node_id] = outcome
                     if outcome["ok"]:
                         node.healthy = True
@@ -319,11 +351,35 @@ class Planner:
             if r.status_code in (200, 202):
                 status = str(body.get("status", "applied"))
                 # 202/deferred means accepted but not yet visible: not confirmed.
-                ok = r.status_code == 200 and status in ("applied", "noop")
+                if r.status_code == 202:
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "error": f"deferred (HTTP {r.status_code})",
+                    }
+                if status not in ("applied", "noop"):
+                    # e.g. "stale": the node applied something newer; never
+                    # confirm the desired version from this response.
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "error": f"node reports {status}; applied generation "
+                        f"{body.get('generation')} != desired {gen}",
+                    }
+                # Confirm only when the node echoes the *exact* generation and
+                # value set we asked for.  Same values alone are not enough:
+                # the push might have raced with a newer/older version.
+                echo_gen = body.get("generation")
+                echo_values = sorted(body.get("values", []))
+                if echo_gen == gen and echo_values == sorted(values):
+                    return {"ok": True, "status": status, "error": None}
                 return {
-                    "ok": ok,
+                    "ok": False,
                     "status": status,
-                    "error": None if ok else f"deferred (HTTP {r.status_code})",
+                    "error": (
+                        f"unconfirmed echo: generation={echo_gen} values={echo_values} "
+                        f"!= desired generation={gen} values={sorted(values)}"
+                    ),
                 }
             return {
                 "ok": False,
@@ -332,6 +388,46 @@ class Planner:
             }
         except Exception as exc:  # network error/timeout
             return {"ok": False, "status": "unreachable", "error": f"{type(exc).__name__}: {exc}"}
+
+    def _fetch_node_zone(self, node: NodeState) -> Optional[Dict]:
+        """Fetch the node's own per-name applied state, or None on failure."""
+        try:
+            r = httpx.get(f"{node.api_url}/zone", timeout=self.push_timeout)
+            r.raise_for_status()
+            return r.json().get("zones", {})
+        except Exception as exc:
+            log.info(
+                "node=%s zone reconciliation fetch failed: %s",
+                node.node_id,
+                exc,
+            )
+            return None
+
+    def _reconcile_node(self, node: NodeState, name: str) -> bool:
+        """Confirm ``name`` on ``node`` only if its applied version is exact.
+
+        Both the value set *and* the per-name applied generation reported by
+        the node have to equal the planner's desired version.  This is how a
+        deferred push that has since landed gets confirmed without re-pushing,
+        and why a pending withdrawal is never cleared merely because the
+        currently served values happen to look identical.
+        """
+        wanted_values = sorted(self.desired.get(name, []))
+        wanted_gen = self.name_generation.get(name, -1)
+        zones = self._fetch_node_zone(node)
+        if zones is None:
+            return False
+        entry = zones.get(name) or zones.get(name + ".")
+        if not entry:
+            return False
+        applied_gen = entry.get("generation")
+        applied_values = sorted(entry.get("values", []))
+        if applied_gen == wanted_gen and applied_values == wanted_values:
+            node.confirmed[name] = (list(wanted_values), wanted_gen)
+            node.healthy = True
+            node.last_error = None
+            return True
+        return False
 
     # -- DNS observation ---------------------------------------------------
     def query_node(self, node: NodeState, name: str) -> NodeObservation:
@@ -367,21 +463,15 @@ class Planner:
             name, value = order.name, order.value
             obs = {nid: self.query_node(n, name) for nid, n in self.nodes.items()}
             missing = [nid for nid, o in obs.items() if value not in o.values]
-            # DNS is the source of truth: if a node serves exactly the desired
-            # set, treat the push as confirmed without resending.
-            desired = sorted(self.desired.get(name, []))
-            for nid, o in obs.items():
-                node = self.nodes[nid]
-                if not o.error and sorted(o.values) == desired:
-                    node.confirmed[name] = (
-                        desired,
-                        self.name_generation.get(name, -1),
-                    )
-                    # DNS proves this node has converged, even if the last
-                    # push response looked like a failure (e.g. deferred).
-                    if not node.healthy:
-                        node.healthy = True
-                        node.last_error = None
+            # Reconcile confirmation against each node's *applied generation*
+            # rather than the DNS answers above.  Readiness/verifiability is
+            # still decided purely by what the nodes serve over DNS; the
+            # confirmation ledger is separate and must never treat identical
+            # values from an older generation as the current version landed.
+            # This also picks up deferred pushes once they are applied, without
+            # sending another request that would rewrite the record.
+            for nid, node in self.nodes.items():
+                self._reconcile_node(node, name)
             if status != "open":
                 still = [nid for nid, o in obs.items() if value in o.values]
                 ready = False
@@ -515,6 +605,10 @@ class Planner:
                         dns=f"{n.dns_host}:{n.dns_port}",
                         healthy=n.healthy,
                         last_error=n.last_error,
+                        confirmed={
+                            cname: NameConfirmation(values=list(cvals), generation=cgen)
+                            for cname, (cvals, cgen) in sorted(n.confirmed.items())
+                        },
                         pushes=pushes,
                     )
                 )

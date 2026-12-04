@@ -39,6 +39,14 @@ class ZoneStore:
     carries the planner's ``generation``.  A push older than the newest one
     applied *for the same name* is rejected, so a delayed old update can never
     overwrite a newer record -- while unrelated names stay independent.
+
+    The per-name applied generation is tracked separately from the record
+    contents: a push whose values are identical to what is already served
+    (including a re-push of the very same generation) is a ``noop`` -- the
+    record is neither rewritten nor counted in ``version`` -- yet its
+    generation is still remembered, which is also how a withdrawal (the name
+    disappearing from the zone) keeps guarding against late lower-generation
+    updates.
     """
 
     def __init__(self, node: str, default_ttl: int = 60) -> None:
@@ -67,9 +75,33 @@ class ZoneStore:
     def values(self, name: str) -> List[str]:
         return [v for v, _ in self.entries(name)]
 
+    def applied_generation(self, name: str) -> int:
+        """Newest generation applied for ``name``; kept even after withdrawal."""
+        name = self.norm(name)
+        with self._lock:
+            return self._name_gen.get(name, -1)
+
     def snapshot(self) -> Dict[str, List[str]]:
+        """Live records only: name -> sorted values (withdrawn names omitted)."""
         with self._lock:
             return {name: sorted(vals) for name, vals in self._tx.items() if vals}
+
+    def zone_detail(self) -> Dict[str, Dict]:
+        """Full per-name view, including withdrawn names and their generations.
+
+        The planner reconciles against this: confirming a push requires both
+        the exact value set *and* the exact applied generation, so a pending
+        withdrawal cannot be hidden by values that merely look identical.
+        """
+        with self._lock:
+            detail: Dict[str, Dict] = {}
+            for name, gen in self._name_gen.items():
+                detail[name] = {
+                    "values": sorted(self._tx.get(name, {})),
+                    "generation": gen,
+                    "ttl": self.default_ttl,
+                }
+            return detail
 
     def apply(self, name: str, values: List[str], ttl: int, generation: int) -> str:
         """Make ``values`` the complete record set for ``name``.
@@ -78,6 +110,11 @@ class ZoneStore:
         the incoming set are removed, which is how closed orders' tokens are
         retired without touching values other open orders still need (the
         planner sends the union of the open orders' values).
+
+        ``version`` only moves when the record set actually changes.  A
+        repeated push of the same generation -- or a newer generation carrying
+        identical values -- updates generation bookkeeping without rewriting
+        the record and without bumping ``version``.
         """
         name = self.norm(name)
         with self._lock:
@@ -92,25 +129,30 @@ class ZoneStore:
                 )
                 return "stale"
             values = sorted(set(values))
-            current = self._tx.get(name, {})
-            unchanged = sorted(current) == values
-            if values:
-                self._tx[name] = {v: generation for v in values}
-            else:
-                self._tx.pop(name, None)
+            current = sorted(self._tx.get(name, {}))
+            changed = current != values
+            if changed:
+                if values:
+                    self._tx[name] = {v: generation for v in values}
+                else:
+                    # The record leaves the zone, but _name_gen intentionally
+                    # keeps the generation so a late lower-gen push for the
+                    # same name is still rejected as stale.
+                    self._tx.pop(name, None)
+                self.version += 1
             self._name_gen[name] = generation
             self.last_generation = max(self.last_generation, generation)
-            self.version += 1
             log.info(
-                "node=%s applied %s=%r ttl=%s gen=%s (changed=%s)",
+                "node=%s %s %s=%r ttl=%s gen=%s (changed=%s)",
                 self.node,
+                "applied" if changed else "noop",
                 name,
                 values,
                 ttl,
                 generation,
-                not unchanged,
+                changed,
             )
-            return "applied" if not unchanged else "noop"
+            return "applied" if changed else "noop"
 
 
 class ZoneResolver(BaseResolver):
@@ -144,7 +186,9 @@ class UpdateIn(BaseModel):
 
 class UpdateOut(BaseModel):
     node: str
+    name: str
     status: str
+    generation: int
     version: int
     values: List[str]
 
@@ -179,7 +223,9 @@ def build_app(store: ZoneStore) -> FastAPI:
             "node": store.node,
             "version": store.version,
             "last_generation": store.last_generation,
-            "zones": store.snapshot(),
+            # Per-name entries include the applied generation and are kept for
+            # withdrawn names too, so the planner can reconcile withdrawals.
+            "zones": store.zone_detail(),
         }
 
     @app.post("/zone", response_model=UpdateOut, responses={503: {"model": UpdateOut}})
@@ -198,7 +244,9 @@ def build_app(store: ZoneStore) -> FastAPI:
                 status_code=503,
                 content=UpdateOut(
                     node=store.node,
+                    name=store.norm(body.name),
                     status="failed",
+                    generation=store.applied_generation(body.name),
                     version=store.version,
                     values=store.values(body.name),
                 ).model_dump(),
@@ -230,7 +278,9 @@ def build_app(store: ZoneStore) -> FastAPI:
                 status_code=202,
                 content=UpdateOut(
                     node=store.node,
+                    name=store.norm(body.name),
                     status="deferred",
+                    generation=store.applied_generation(body.name),
                     version=store.version,
                     values=store.values(body.name),
                 ).model_dump(),
@@ -239,7 +289,9 @@ def build_app(store: ZoneStore) -> FastAPI:
         status = store.apply(body.name, body.values, body.ttl, body.generation)
         return UpdateOut(
             node=store.node,
+            name=store.norm(body.name),
             status=status,
+            generation=store.applied_generation(body.name),
             version=store.version,
             values=store.values(body.name),
         )
